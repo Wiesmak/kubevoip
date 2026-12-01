@@ -102,6 +102,8 @@ jobs:
       - uses: helm/kind-action@v1
         with:
           cluster_name: kind
+          version: v0.32.0
+          node_image: kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5
       - run: |
           kind load docker-image \
             kubevoip:test \
@@ -351,3 +353,11 @@ jobs:
           kubectl -n kubevoip-platform describe deployment kubevoip-kubevoip || true
           kubectl -n kubevoip-platform describe deployment home-sip-gateway || true
           kubectl -n kubevoip-platform logs deployment/kubevoip-kubevoip --previous || true
+          kubectl get pods -A -o wide || true
+          kubectl get events -A --sort-by=.lastTimestamp || true
+          kubectl -n asterisk-demo describe pods || true
+          kubectl -n asterisk-demo describe deployment kubevoip-kubevoip || true
+          docker exec kind-control-plane \
+            journalctl -u kubelet -n 200 --no-pager || true
+          docker exec kind-control-plane \
+            journalctl -u containerd -n 200 --no-pager || true
