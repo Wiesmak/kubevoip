@@ -1,24 +1,21 @@
 name: Publish backport image
 
 on:
-  workflow_dispatch:
-    inputs:
-      source_sha:
-        description: Commit SHA of the backport to build
-        required: true
-        type: string
+  push:
+    tags:
+      - '**'
 
 permissions:
   contents: read
 
 jobs:
   test:
+    if: github.repository == 'Wiesmak/kubevoip' && !github.event.deleted
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.source_sha }}
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@v8.2.0
@@ -38,8 +35,22 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.source_sha }}
           persist-credentials: false
+
+      - name: Determine image tag
+        id: image
+        shell: bash
+        run: |
+          export LC_ALL=C
+          tag="$GITHUB_REF_NAME"
+          if [[ ! "$tag" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+            # Keep Docker-compatible tags verbatim and disambiguate normalized tags.
+            slug="$(printf '%s' "$tag" | sed 's/[^a-zA-Z0-9_.-]/-/g')"
+            digest="$(printf '%s' "$tag" | sha256sum)"
+            tag="git-${slug:0:107}-${digest:0:16}"
+          fi
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+          printf 'revision=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-qemu-action@v3
 
@@ -56,8 +67,8 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ghcr.io/wiesmak/kubevoip:v0.6.8-userns.1
+          tags: ghcr.io/wiesmak/kubevoip:${{ steps.image.outputs.tag }}
           labels: |
             org.opencontainers.image.source=https://github.com/Wiesmak/kubevoip
-            org.opencontainers.image.revision=${{ inputs.source_sha }}
-            org.opencontainers.image.version=0.6.8-userns.1
+            org.opencontainers.image.revision=${{ steps.image.outputs.revision }}
+            org.opencontainers.image.version=${{ github.ref_name }}
