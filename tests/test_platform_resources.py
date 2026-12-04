@@ -153,6 +153,39 @@ def test_asterisk_pool_uses_private_service_and_headless_identity():
     assert "logger.conf" in mounted
 
 
+def test_asterisk_pool_mounts_ringback_pvc_only_when_configured():
+    spec = AsteriskPoolSpec.model_validate(
+        {
+            "applications": {
+                "earlyMedia": {
+                    "sipUserRef": {"name": "worker"},
+                    "ringbackPersistentVolumeClaimRef": {"name": "custom-audio"},
+                },
+            }
+        }
+    )
+    auth = {"username": "worker", "realm": "home", "host": "gateway.example.net", "ha1": "a" * 32}
+    resources = build_asterisk_pool_resources("apps", "test", OWNER, spec, early_media_auth=auth)
+    disabled = build_asterisk_pool_resources("apps", "test", OWNER, AsteriskPoolSpec())
+
+    assert resources[1:3] == disabled[1:3]
+    assert set(disabled[0]["data"]) == {"extensions.conf", "logger.conf", "pjsip.conf", "rtp.conf"}
+    assert set(resources[0]["data"]) == {*disabled[0]["data"], "musiconhold.conf"}
+    pod = resources[3]["spec"]["template"]["spec"]
+    disabled_pod = disabled[3]["spec"]["template"]["spec"]
+    assert disabled_pod["volumes"] == [{"name": "config", "secret": {"secretName": "apps-asterisk-pool-config"}}]
+    assert pod["volumes"] == [
+        *disabled_pod["volumes"],
+        {"name": "ringback-audio", "persistentVolumeClaim": {"claimName": "custom-audio", "readOnly": True}},
+    ]
+    assert pod["containers"][0]["volumeMounts"][-1] == {
+        "name": "ringback-audio",
+        "mountPath": "/var/lib/asterisk/moh/kubevoip-ringback",
+        "readOnly": True,
+    }
+    assert len(disabled_pod["containers"][0]["volumeMounts"]) == len(disabled[0]["data"])
+
+
 def test_asterisk_pool_mounts_voicemail_odbc_config():
     owner = {**OWNER, "kind": "AsteriskPool"}
     spec = AsteriskPoolSpec.model_validate(

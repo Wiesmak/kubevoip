@@ -557,7 +557,7 @@ spec:
               image: &id001
                 type: string
                 minLength: 1
-              databaseSecretRef:
+              databaseSecretRef: &id002
                 type: object
                 properties:
                   name: *id001
@@ -591,6 +591,18 @@ spec:
                     - rule: self.mainExtension != self.depositExtension
                       message: voicemail mainExtension and depositExtension must be
                         different
+                  earlyMedia:
+                    type: object
+                    properties:
+                      extension:
+                        type: string
+                        pattern: ^[0-9]+$
+                        default: '702'
+                      sipUserRef: *id002
+                      ringbackPersistentVolumeClaimRef: *id002
+                    required:
+                    - sipUserRef
+                    - ringbackPersistentVolumeClaimRef
             x-kubernetes-validations:
             - rule: '!has(self.applications) || !has(self.applications.voicemail)
                 || !self.applications.voicemail.enabled || has(self.databaseSecretRef)'

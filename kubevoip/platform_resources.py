@@ -4,7 +4,7 @@ import base64
 from typing import Any
 
 from kubevoip.models import AsteriskPoolSpec, MediaRelaySpec, SIPGatewaySpec
-from kubevoip.platform_render import render_kamailio_config, render_worker_configs, stable_hash
+from kubevoip.platform_render import RINGBACK_DIRECTORY, render_kamailio_config, render_worker_configs, stable_hash
 
 
 def component_labels(component: str, name: str) -> dict[str, str]:
@@ -186,12 +186,26 @@ def build_asterisk_pool_resources(
     owner: dict[str, Any],
     spec: AsteriskPoolSpec,
     database: dict[str, str] | None = None,
+    early_media_auth: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     base = f"{name}-asterisk-pool"
     headless_name = f"{base}-headless"
     labels = component_labels("asterisk-worker", name)
     common = {"namespace": namespace, "instance": name, "owner": owner}
-    configs = render_worker_configs(spec, database)
+    configs = render_worker_configs(spec, database, early_media_auth)
+    mounts = [_asterisk_config_mount(filename) for filename in configs]
+    volumes = [{"name": "config", "secret": {"secretName": f"{base}-config"}}]
+    if early_media := spec.applications.early_media:
+        mounts.append({"name": "ringback-audio", "mountPath": RINGBACK_DIRECTORY, "readOnly": True})
+        volumes.append(
+            {
+                "name": "ringback-audio",
+                "persistentVolumeClaim": {
+                    "claimName": early_media.ringback_persistent_volume_claim_ref.name,
+                    "readOnly": True,
+                },
+            }
+        )
     checksum = stable_hash(configs)
     secret = {
         "apiVersion": "v1",
@@ -234,11 +248,11 @@ def build_asterisk_pool_resources(
                             "image": spec.image,
                             "env": env,
                             **({"envFrom": env_from} if env_from else {}),
-                            "volumeMounts": [_asterisk_config_mount(filename) for filename in configs],
+                            "volumeMounts": mounts,
                             "readinessProbe": {"exec": {"command": ["asterisk", "-rx", "core show uptime"]}, "periodSeconds": 10},
                         }
                     ],
-                    "volumes": [{"name": "config", "secret": {"secretName": f"{base}-config"}}],
+                    "volumes": volumes,
                 },
             },
         },

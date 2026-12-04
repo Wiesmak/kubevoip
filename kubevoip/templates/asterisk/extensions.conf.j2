@@ -20,3 +20,16 @@ exten => {{ voicemail.deposit_extension }},1,NoOp(KubeVoIP voicemail deposit)
  same => n(missing),Playback(vm-goodbye)
  same => n,Hangup()
 {% endif %}
+{% if early_media -%}
+
+exten => {{ early_media.extension }},1,NoOp(KubeVoIP Early Media outbound)
+ same => n,Set(KUBEVOIP_DEST=${PJSIP_HEADER(read,X-KubeVoIP-Destination)})
+ same => n,Set(KUBEVOIP_DIAL=${FILTER(0-9+.*,${KUBEVOIP_DEST})})
+ same => n,GotoIf($[0${LEN(${KUBEVOIP_DIAL})} = 0 | 0${LEN(${KUBEVOIP_DIAL})} != 0${LEN(${KUBEVOIP_DEST})}]?invalid)
+ same => n,Progress()
+ same => n,Dial(PJSIP/${KUBEVOIP_DIAL}@kamailio-out,90,m(kubevoip-ringback)i)
+ same => n,GotoIf($["${DIALSTATUS}" = "NOANSWER"]?timeout)
+ same => n,Hangup(${HANGUPCAUSE})
+ same => n(timeout),Hangup(19)
+ same => n(invalid),Hangup(28)
+{% endif -%}

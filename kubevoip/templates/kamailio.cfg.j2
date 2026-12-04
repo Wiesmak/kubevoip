@@ -1,6 +1,7 @@
 #!KAMAILIO
 #!define ADVERTISED_ADDR "{{ external_address }}"
 #!define INTERNAL_ADDR "{{ internal_address }}"
+#!define GATEWAY_SERVICE "{{ gateway_service }}"
 #!define AUTH_REALM "{{ auth_realm }}"
 #!define RTPENGINE_SOCKETS "{{ relay_sockets }}"
 #!define KUBEVOIP_NAMESPACE "{{ namespace }}"
@@ -10,6 +11,7 @@ log_stderror=yes
 debug=2
 alias=ADVERTISED_ADDR:5060
 alias=INTERNAL_ADDR:5060
+alias=GATEWAY_SERVICE:5060
 listen=udp:0.0.0.0:5060 advertise ADVERTISED_ADDR:5060
 loadmodule "db_postgres.so"
 loadmodule "tm.so"
@@ -65,14 +67,24 @@ request_route {
   route(LOG_SIP_MESSAGE);
 {% endif %}
   if (!mf_process_maxfwd_header("10")) { send_reply("483", "Too Many Hops"); exit; }
-  route(DETECT_TRUSTED_TRUNK);
-  if (is_method("BYE|CANCEL")) {
-    xlog("L_INFO", "kubevoip_sip_event namespace={{ namespace }} gateway={{ gateway_name }} stage=rtpengine_delete method=$rm call_id=$ci source=$si\n");
-    rtpengine_delete();
+  remove_hf("X-KubeVoIP-Destination");
+  if (is_method("CANCEL")) {
+    if (t_check_trans()) {
+      route(DELETE_MEDIA);
+      t_relay();
+    }
+    exit;
   }
   if (has_totag()) {
-    if (loose_route()) { route(RELAY); exit; }
-    if (is_method("ACK")) { exit; }
+    if (loose_route()) {
+      if (is_method("BYE")) { route(DELETE_MEDIA); }
+      route(RELAY);
+      exit;
+    }
+    if (is_method("ACK")) {
+      if (t_check_trans()) { t_relay(); }
+      exit;
+    }
     xlog("L_WARN", "kubevoip_sip_event namespace={{ namespace }} gateway={{ gateway_name }} stage=dialog_not_found method=$rm call_id=$ci source=$si\n");
     send_reply("404", "Dialog not found");
     exit;
@@ -99,6 +111,10 @@ request_route {
     route(HANDLE_MWI_PUBLISH);
     exit;
   }
+  # Worker INVITEs always authenticate, even if a trusted trunk CIDR matches.
+  if (is_method("INVITE") && $hdr(User-Agent) != "KubeVoIP-Asterisk-Worker") {
+    route(DETECT_TRUSTED_TRUNK);
+  }
   if (is_method("INVITE") && !isflagset(1)) {
     if (!proxy_authorize(AUTH_REALM, "subscriber")) {
       xlog("L_INFO", "kubevoip_sip_event namespace={{ namespace }} gateway={{ gateway_name }} stage=invite_challenge call_id=$ci source=$si target=$rU\n");
@@ -106,6 +122,8 @@ request_route {
       exit;
     }
     route(LOAD_AUTHENTICATED_POLICY);
+    # User-Agent selects media routing only after digest authentication.
+    if ($hdr(User-Agent) == "KubeVoIP-Asterisk-Worker") { setflag(2); }
     consume_credentials();
   }
   if (is_method("INVITE") && $avp(caller_policy) == $null) {
@@ -118,7 +136,12 @@ request_route {
     send_reply("404", "No route");
     exit;
   }
-  if (is_method("INVITE")) { dlg_manage(); {{ record_route_line }} }
+  if (is_method("INVITE")) {
+    dlg_manage();
+    if (isflagset(2)) {
+      {{ worker_record_route_line }}
+    } else { {{ record_route_line }} }
+  }
   route(ROUTE_INVITE);
   exit;
 }
@@ -245,11 +268,21 @@ route[LOAD_AUTHENTICATED_POLICY] {
   sql_result_free("caller");
 }
 
+route[DELETE_MEDIA] {
+  xlog("L_INFO", "kubevoip_sip_event namespace={{ namespace }} gateway={{ gateway_name }} stage=rtpengine_delete method=$rm call_id=$ci source=$si\n");
+  rtpengine_delete();
+}
+
 route[RTPENGINE_OFFER_GENERIC] {
   $dlg_var(media_target) = "generic";
   if (has_body("application/sdp")) {
     xlog("L_INFO", "kubevoip_sip_event namespace={{ namespace }} gateway={{ gateway_name }} stage=rtpengine_offer call_id=$ci source=$si target=$rU media_target=generic\n");
-    rtpengine_offer("replace-origin replace-session-connection direction=external direction=external");
+    if (isflagset(2)) {
+      $dlg_var(media_target) = "asterisk-out";
+      rtpengine_offer("replace-origin replace-session-connection direction=internal direction=external");
+    } else {
+      rtpengine_offer("replace-origin replace-session-connection direction=external direction=external");
+    }
   }
 }
 
@@ -272,6 +305,11 @@ route[ROUTE_INVITE] {
   }
   $avp(target_kind) = $dbr(route=>[0,0]);
   xlog("L_INFO", "kubevoip_sip_event namespace={{ namespace }} gateway={{ gateway_name }} stage=route_selected call_id=$ci source=$si target=$rU target_kind=$avp(target_kind)\n");
+  if (isflagset(2) && $avp(target_kind) != "SIPTrunk") {
+    sql_result_free("route");
+    send_reply("403", "Asterisk outbound calls require a trunk");
+    exit;
+  }
   if ($avp(target_kind) == "SIPUser") {
     $rU = $dbr(route=>[0,4]);
     $avp(vm_mailbox) = $dbr(route=>[0,10]);
@@ -296,10 +334,13 @@ route[ROUTE_INVITE] {
     exit;
   }
   if ($avp(target_kind) == "AsteriskPool") {
+    $var(original_destination) = $rU;
+    append_hf("X-KubeVoIP-Destination: $var(original_destination)\r\n");
     $rU = $dbr(route=>[0,2]);
     $du = "sip:" + $dbr(route=>[0,3]) + ":5060";
     sql_result_free("route");
     route(RTPENGINE_OFFER_ASTERISK);
+    t_on_failure("ASTERISK_FAILURE");
     route(RELAY);
     exit;
   }
@@ -308,7 +349,12 @@ route[ROUTE_INVITE] {
     if ($dbr(route=>[0,6]) != "") {
       uac_replace_from($dbr(route=>[0,6]), "sip:" + $dbr(route=>[0,6]) + "@ADVERTISED_ADDR");
     }
-    $rd = $dbr(route=>[0,5]);
+    if (isflagset(2)) {
+      # The worker's AOR supplies an explicit gateway port. Replace it with the trunk destination.
+      $ru = "sip:" + $rU + "@" + $dbr(route=>[0,5]);
+    } else {
+      $rd = $dbr(route=>[0,5]);
+    }
     $du = "sip:" + $dbr(route=>[0,5]);
     $avp(auser) = $dbr(route=>[0,7]);
     $avp(arealm) = $dbr(route=>[0,8]);
@@ -370,12 +416,17 @@ route[SEND_TO_VOICEMAIL] {
   exit;
 }
 
+failure_route[ASTERISK_FAILURE] {
+  if (!t_is_canceled()) { route(DELETE_MEDIA); }
+}
+
 failure_route[TRUNK_AUTH] {
   if (t_is_canceled()) { exit; }
   if (t_check_status("401|407") && $avp(auser) != "" && $avp(apass) != "") {
     xlog("L_INFO", "kubevoip_sip_event namespace={{ namespace }} gateway={{ gateway_name }} stage=trunk_auth_retry call_id=$ci\n");
     if (uac_auth_mode("1")) { t_relay(); exit; }
   }
+  if (isflagset(2)) { route(DELETE_MEDIA); }
 }
 
 failure_route[VOICEMAIL_FALLBACK] {
@@ -418,6 +469,7 @@ route[LOG_SIP_MESSAGE] {
 
 {% endif %}
 onreply_route[MANAGE_REPLY] {
+  remove_hf("X-KubeVoIP-Destination");
 {% if sip_headers.enabled %}
   route(LOG_SIP_MESSAGE);
 {% endif %}
@@ -425,6 +477,8 @@ onreply_route[MANAGE_REPLY] {
     xlog("L_INFO", "kubevoip_sip_event namespace={{ namespace }} gateway={{ gateway_name }} stage=rtpengine_answer call_id=$ci status=$rs\n");
     if ($dlg_var(media_target) == "asterisk") {
       rtpengine_answer("replace-origin replace-session-connection direction=internal direction=external");
+    } else if ($dlg_var(media_target) == "asterisk-out") {
+      rtpengine_answer("replace-origin replace-session-connection direction=external direction=internal");
     } else {
       rtpengine_answer("replace-origin replace-session-connection direction=external direction=external");
     }

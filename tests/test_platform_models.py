@@ -261,6 +261,49 @@ def test_asterisk_pool_voicemail_requires_database_ref():
         )
 
 
+@pytest.mark.parametrize(
+    ("applications", "extension", "error"),
+    [
+        ({}, {}, None),
+        ({}, {"extension": "705"}, None),
+        ({}, {"extension": "7+2"}, "pattern"),
+        ({}, {"extension": ""}, "pattern"),
+        ({}, {"extension": "600"}, "collides"),
+        ({"voicemail": {"enabled": True}}, {"extension": "700"}, "collides"),
+        ({"voicemail": {"enabled": True}}, {"extension": "701"}, "collides"),
+        ({"voicemail": {"enabled": False}}, {"extension": "700"}, None),
+    ],
+)
+def test_asterisk_pool_early_media_extension(applications, extension, error):
+    spec = {
+        "databaseSecretRef": {"name": "db"},
+        "applications": {
+            **applications,
+            "earlyMedia": {
+                "sipUserRef": {"name": "ringback"},
+                "ringbackPersistentVolumeClaimRef": {"name": "audio"},
+                **extension,
+            },
+        },
+    }
+    if error:
+        with pytest.raises(ValidationError, match=error):
+            AsteriskPoolSpec.model_validate(spec)
+    else:
+        early_media = AsteriskPoolSpec.model_validate(spec).applications.early_media
+        assert early_media.extension == extension.get("extension", "702")
+        assert early_media.sip_user_ref.name == "ringback"
+        assert early_media.ringback_persistent_volume_claim_ref.name == "audio"
+
+
+@pytest.mark.parametrize("required", ["sipUserRef", "ringbackPersistentVolumeClaimRef"])
+def test_asterisk_pool_early_media_requires_references(required):
+    application = {"sipUserRef": {"name": "ringback"}, "ringbackPersistentVolumeClaimRef": {"name": "audio"}}
+    del application[required]
+    with pytest.raises(ValidationError, match=required):
+        AsteriskPoolSpec.model_validate({"applications": {"earlyMedia": application}})
+
+
 def test_voicemail_mailbox_validates_email_and_fallback():
     spec = VoicemailMailboxSpec.model_validate(
         {

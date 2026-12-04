@@ -8,6 +8,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from kubevoip.models import AsteriskPoolSpec, SIPGatewaySpec
 
+RINGBACK_DIRECTORY = "/var/lib/asterisk/moh/kubevoip-ringback"
 TEMPLATE_DIR = Path(__file__).parent / "templates"
 TEMPLATES = Environment(
     loader=FileSystemLoader(TEMPLATE_DIR),
@@ -27,14 +28,22 @@ def render_template(name: str, **values: object) -> str:
     return TEMPLATES.get_template(name).render(**values)
 
 
-def render_worker_configs(spec: AsteriskPoolSpec, database: dict[str, str] | None = None) -> dict[str, str]:
+def render_worker_configs(
+    spec: AsteriskPoolSpec,
+    database: dict[str, str] | None = None,
+    early_media_auth: dict[str, str] | None = None,
+) -> dict[str, str]:
     voicemail = spec.applications.voicemail
+    early_media = spec.applications.early_media
+    if early_media and early_media_auth is None:
+        raise ValueError("Early Media rendering requires outbound authentication")
     configs = {
-        "pjsip.conf": render_template("asterisk/pjsip.conf.j2"),
+        "pjsip.conf": render_template("asterisk/pjsip.conf.j2", early_media_auth=early_media_auth if early_media else None),
         "extensions.conf": render_template(
             "asterisk/extensions.conf.j2",
             echo_extension=spec.applications.echo_extension,
             voicemail=voicemail,
+            early_media=early_media,
         ),
         "rtp.conf": render_template("asterisk/rtp.conf.j2"),
         "logger.conf": render_template("asterisk/logger.conf.j2"),
@@ -50,6 +59,8 @@ def render_worker_configs(spec: AsteriskPoolSpec, database: dict[str, str] | Non
                 "odbc.ini": render_template("asterisk/odbc.ini.j2", database=database),
             }
         )
+    if early_media:
+        configs["musiconhold.conf"] = render_template("asterisk/musiconhold.conf.j2", ringback_directory=RINGBACK_DIRECTORY)
     return configs
 
 
@@ -72,6 +83,12 @@ def render_kamailio_config(
     relay_sockets = " ".join(relay_endpoints)
     external_record_route = kamailio_string(external_address)
     internal_record_route = kamailio_string(internal_address)
+    gateway_service = f"{gateway_name}-sip-gateway.{namespace}.svc.cluster.local"
+    worker_record_route_line = "record_route();"
+    if external_address != gateway_service:
+        worker_record_route_line = (
+            f'record_route_preset("{external_record_route}:5060;r2=on", "{kamailio_string(gateway_service)}:5060;r2=on");'
+        )
     capture = spec.observability.capture
     capture_mode = {"transaction": "t", "dialog": "d"}[capture.capture_mode]
     if internal_address == external_address:
@@ -162,6 +179,8 @@ def render_kamailio_config(
         capture_mode=capture_mode,
         hep_destination=f"sip:{kamailio_define(capture.hep_address)}:{capture.hep_port}",
         record_route_line=record_route_line,
+        worker_record_route_line=worker_record_route_line,
+        gateway_service=kamailio_string(gateway_service),
         trusted_query_prefix=trusted_query_prefix,
         trusted_query_suffix=trusted_query_suffix,
         caller_query_prefix=caller_query_prefix,
