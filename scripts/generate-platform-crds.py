@@ -216,7 +216,17 @@ SPECS = {
             "replicas": integer(minimum=1, maximum=32, default=1),
             "image": name,
             "applications": obj(
-                {"echoExtension": string(pattern=r"^[0-9]+$", default="600")},
+                {
+                    "echoExtension": string(pattern=r"^[0-9]+$", default="600"),
+                    "earlyMedia": obj(
+                        {
+                            "extension": string(pattern="^[0-9]+$", default="702"),
+                            "sipUserRef": local_ref,
+                            "ringbackPersistentVolumeClaimRef": local_ref,
+                        },
+                        ("sipUserRef", "ringbackPersistentVolumeClaimRef"),
+                    ),
+                },
             ),
         }
     ),

@@ -19,6 +19,7 @@ from kubevoip.database import (
     reconcile_dial_policy,
     reconcile_sip_trunk,
     reconcile_sip_user,
+    subscriber_ha1,
     trunk_digest_ha1,
 )
 from kubevoip.k8s import Kubernetes
@@ -200,7 +201,23 @@ def reconcile_media_relay(body: dict[str, Any], raw_spec: dict[str, Any], kubern
 def reconcile_asterisk_pool(body: dict[str, Any], raw_spec: dict[str, Any], kubernetes: Kubernetes) -> dict[str, Any]:
     spec = _model(AsteriskPoolSpec, raw_spec)
     namespace, name = body["metadata"]["namespace"], body["metadata"]["name"]
-    for resource in build_asterisk_pool_resources(name, namespace, body, spec):
+    early_media_auth = None
+    if early_media := spec.applications.early_media:
+        try:
+            user = _model(SIPUserSpec, kubernetes.read_custom(namespace, "sipusers", early_media.sip_user_ref.name)["spec"])
+            realm = user.gateway_ref.name
+            _gateway(namespace, realm, kubernetes)
+            password = kubernetes.read_secret(namespace, user.password_secret_ref.name, user.password_secret_ref.key)
+        except (ApiException, KeyError, ValueError) as error:
+            raise DependencyError("AsteriskPool Early Media SIPUser or password Secret is unavailable") from error
+        ha1, _ = subscriber_ha1(user.auth_username, realm, password)
+        early_media_auth = {
+            "host": f"{realm}-sip-gateway.{namespace}.svc.cluster.local",
+            "realm": realm,
+            "username": user.auth_username,
+            "ha1": ha1,
+        }
+    for resource in build_asterisk_pool_resources(name, namespace, body, spec, early_media_auth=early_media_auth):
         kubernetes.apply(resource)
     ready = kubernetes.ready_replicas(namespace, f"{name}-asterisk-pool")
     return platform_status(

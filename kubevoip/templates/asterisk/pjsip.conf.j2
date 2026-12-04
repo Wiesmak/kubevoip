@@ -13,7 +13,8 @@ context=applications
 disallow=all
 allow=ulaw
 aors=kamailio
-
+{% if early_media_auth %}direct_media=no
+{% endif %}
 [kamailio]
 type=aor
 max_contacts=10
@@ -22,3 +23,26 @@ max_contacts=10
 type=identify
 endpoint=kamailio
 match=0.0.0.0/0
+{% if early_media_auth %}
+[kamailio-out]
+type=endpoint
+transport=transport-udp
+aors=kamailio-out
+outbound_auth=kamailio-out
+from_user={{ early_media_auth.username }}
+disallow=all
+allow=ulaw
+allow=alaw
+direct_media=no
+
+[kamailio-out]
+type=aor
+contact=sip:{{ early_media_auth.host }}:5060
+
+[kamailio-out]
+type=auth
+auth_type=md5
+username={{ early_media_auth.username }}
+realm={{ early_media_auth.realm }}
+md5_cred={{ early_media_auth.ha1 }}
+{% endif -%}

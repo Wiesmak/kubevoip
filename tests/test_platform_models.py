@@ -2,6 +2,7 @@ import pytest
 from pydantic import ValidationError
 
 from kubevoip.models import (
+    AsteriskPoolSpec,
     CallRouteSpec,
     CallScopeSpec,
     DialPolicySpec,
@@ -259,3 +260,43 @@ def test_media_relay_rejects_nodeport_and_oversized_ranges():
                 "media": {"start": 20000, "end": 22000},
             }
         )
+
+
+@pytest.mark.parametrize(
+    ("applications", "extension", "error"),
+    [
+        ({}, {}, None),
+        ({}, {"extension": "705"}, None),
+        ({}, {"extension": "7+2"}, "pattern"),
+        ({}, {"extension": ""}, "pattern"),
+        ({}, {"extension": "600"}, "collides"),
+        ({"echoExtension": "702"}, {}, "collides"),
+    ],
+)
+def test_asterisk_pool_early_media_extension(applications, extension, error):
+    spec = {
+        "applications": {
+            **applications,
+            "earlyMedia": {
+                "sipUserRef": {"name": "ringback"},
+                "ringbackPersistentVolumeClaimRef": {"name": "audio"},
+                **extension,
+            },
+        },
+    }
+    if error:
+        with pytest.raises(ValidationError, match=error):
+            AsteriskPoolSpec.model_validate(spec)
+    else:
+        early_media = AsteriskPoolSpec.model_validate(spec).applications.early_media
+        assert early_media.extension == extension.get("extension", "702")
+        assert early_media.sip_user_ref.name == "ringback"
+        assert early_media.ringback_persistent_volume_claim_ref.name == "audio"
+
+
+@pytest.mark.parametrize("required", ["sipUserRef", "ringbackPersistentVolumeClaimRef"])
+def test_asterisk_pool_early_media_requires_references(required):
+    application = {"sipUserRef": {"name": "ringback"}, "ringbackPersistentVolumeClaimRef": {"name": "audio"}}
+    del application[required]
+    with pytest.raises(ValidationError, match=required):
+        AsteriskPoolSpec.model_validate({"applications": {"earlyMedia": application}})

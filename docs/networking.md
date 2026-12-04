@@ -29,6 +29,54 @@ PostgreSQL runtime data, and asks an RTPengine replica to rewrite SDP. Direct
 trunk-to-phone media flows through RTPengine without Asterisk. Calls to an
 `AsteriskPool` application flow through RTPengine and one selected Asterisk pod.
 
+## Early Media ringback
+
+Set the image and application on the AsteriskPool to play Music on Hold until
+the outbound destination answers.
+
+```yaml
+spec:
+  image: ghcr.io/wiesmak/kubevoip-asterisk:v0.5.0-early-media.1
+  applications:
+    earlyMedia:
+      extension: "702"
+      sipUserRef:
+        name: ringback-b2bua
+      ringbackPersistentVolumeClaimRef:
+        name: ringback-audio
+```
+
+Verify that the selected runtime loads the PJSIP header and outbound digest
+modules, string functions, Music on Hold, a timing module, WAV support, and
+the basic bridge. The image tag above is intended for Early Media. Use a
+digest that provides those capabilities before enabling the application.
+
+Provision and populate the PVC in the pool's namespace before enabling the
+application. Use supported audio files such as 8 kHz, mono, signed 16-bit PCM
+WAV. ReadWriteOnce storage is suitable for a single replica. Use shared storage
+that can mount across nodes for pools spread across multiple nodes. Make the
+directories traversable and files readable by the runtime UID under OpenShift
+restricted-v3 and any pod user namespace mapping. After changing the audio,
+run `asterisk -rx "moh reload"` on each worker.
+
+Create the dedicated SIPUser in the same namespace and assign it a separate
+DialPolicy whose outbound routes target SIPTrunk resources directly. In the
+phone users' policies, route only the intended outbound numbers to the
+AsteriskPool and extension `702`. Keep the original destination match
+restrictions when changing those routes, and restrict the dedicated policy to
+the destinations it needs. Each call uses two RTPengine sessions, so size the
+media port ranges for the additional leg.
+
+**Before enabling Early Media, restrict direct access to Asterisk.** The
+operator's private Services allow direct access from workloads by default.
+Use an enforced NetworkPolicy or equivalent to permit Asterisk SIP ingress on
+UDP 5060 only from trusted Kamailio pods, while permitting the required RTP
+traffic from RTPengine. Limit who can create or relabel workloads that match
+that policy. Asterisk relies on that boundary when it uses the destination
+authorized by Kamailio to originate the second call.
+
+## SIP authorization and routing
+
 IP-authenticated trunks trust only `SIPTrunk.spec.inbound.allowedSourceCidrs`.
 Untrusted INVITEs receive a proxy-authentication challenge and must authenticate
 as a `SIPUser`.

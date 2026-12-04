@@ -1,8 +1,16 @@
+from base64 import b64decode
+
 import pytest
 
 from kubevoip import platform_controller
 from kubevoip.controller import WaitingForLoadBalancerError
-from kubevoip.platform_controller import reconcile_call_route_controller, reconcile_gateway, reconcile_media_relay, reconcile_sip_trunk_controller
+from kubevoip.platform_controller import (
+    reconcile_asterisk_pool,
+    reconcile_call_route_controller,
+    reconcile_gateway,
+    reconcile_media_relay,
+    reconcile_sip_trunk_controller,
+)
 
 PROFILE = {
     "apiVersion": "kubevoip.com/v1alpha1",
@@ -21,6 +29,9 @@ class FakeKubernetes:
 
     def apply(self, resource):
         self.applied.append(resource)
+
+    def ready_replicas(self, namespace, name):
+        return 1
 
     def read_custom(self, namespace, plural, name):
         if (namespace, plural, name) == ("test", "networkprofiles", "public"):
@@ -212,3 +223,46 @@ def test_sip_trunk_and_call_route_statuses_validate_references(monkeypatch):
     assert route_status["phase"] == "Ready"
     assert calls["trunk"][11] == platform_controller.trunk_digest_ha1("user", "provider.example.net", "password")
     assert calls["route"][4:8] == ("home", "internal", 1000, "100")
+
+
+def test_asterisk_pool_resolves_early_media_credentials():
+    pool = {"apiVersion": "kubevoip.com/v1alpha1", "kind": "AsteriskPool", "metadata": {"name": "apps", "namespace": "test", "uid": "uid"}}
+    spec = {
+        "applications": {
+            "earlyMedia": {
+                "sipUserRef": {"name": "ringback"},
+                "ringbackPersistentVolumeClaimRef": {"name": "audio"},
+            },
+        },
+    }
+    password = "secret;\n[other]\\"
+    kubernetes = FakeKubernetes(
+        custom={
+            ("test", "sipusers", "ringback"): {
+                "spec": {
+                    "gatewayRef": {"name": "home"},
+                    "dialPolicyRef": {"name": "outbound"},
+                    "extension": "900",
+                    "authUsername": "worker",
+                    "passwordSecretRef": {"name": "worker-password", "key": "value"},
+                }
+            },
+            ("test", "sipgateways", "home"): {
+                "spec": {
+                    "databaseSecretRef": {"name": "db"},
+                    "networkProfileRef": {"name": "public"},
+                    "mediaRelayRef": {"name": "relay"},
+                }
+            },
+        },
+        secrets={("test", "worker-password", "value"): password},
+    )
+
+    status = reconcile_asterisk_pool(pool, spec, kubernetes)
+
+    config = b64decode(kubernetes.applied[0]["data"]["pjsip.conf"]).decode()
+    expected_ha1 = platform_controller.subscriber_ha1("worker", "home", password)[0]
+    assert "contact=sip:home-sip-gateway.test.svc.cluster.local:5060" in config
+    assert f"username=worker\nrealm=home\nmd5_cred={expected_ha1}" in config
+    assert "[other]" not in config
+    assert expected_ha1 not in str(status)

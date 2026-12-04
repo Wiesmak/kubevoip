@@ -6,7 +6,7 @@ from typing import Any
 from kubevoip import config
 from kubevoip.controller import InvalidSpecError
 from kubevoip.models import AsteriskPoolSpec, MediaRelaySpec, SIPGatewaySpec
-from kubevoip.platform_render import render_kamailio_config, render_worker_configs, stable_hash
+from kubevoip.platform_render import RINGBACK_DIRECTORY, render_kamailio_config, render_worker_configs, stable_hash
 
 
 def component_labels(component: str, name: str) -> dict[str, str]:
@@ -138,7 +138,7 @@ test -n "$advertised"
 echo "kubevoip_rtp_event component=rtpengine service={service_name} advertised=$advertised pod_ip=$POD_IP port_min={start} port_max={end}"
 exec rtpengine --foreground --log-stderr --table=-1 \
   --log-level=6 --split-logs \
-  --interface="$POD_IP!$advertised" --listen-ng=0.0.0.0:2223 \
+  --interface="external/$POD_IP!$advertised" --interface="internal/$POD_IP" --listen-ng=0.0.0.0:2223 \
   --port-min={start} --port-max={end}
 """
         deployment = {
@@ -177,12 +177,39 @@ exec rtpengine --foreground --log-stderr --table=-1 \
     return resources
 
 
-def build_asterisk_pool_resources(name: str, namespace: str, owner: dict[str, Any], spec: AsteriskPoolSpec) -> list[dict[str, Any]]:
+def build_asterisk_pool_resources(
+    name: str,
+    namespace: str,
+    owner: dict[str, Any],
+    spec: AsteriskPoolSpec,
+    early_media_auth: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
     base = f"{name}-asterisk-pool"
     headless_name = f"{base}-headless"
     labels = component_labels("asterisk-worker", name)
     common = {"namespace": namespace, "instance": name, "owner": owner}
-    configs = render_worker_configs(spec)
+    configs = render_worker_configs(spec, early_media_auth=early_media_auth)
+    mounts = [
+        {
+            "name": "config",
+            "mountPath": f"/etc/asterisk/{filename}",
+            "subPath": filename,
+            "readOnly": True,
+        }
+        for filename in configs
+    ]
+    volumes = [{"name": "config", "secret": {"secretName": f"{base}-config"}}]
+    if early_media := spec.applications.early_media:
+        mounts.append({"name": "ringback-audio", "mountPath": RINGBACK_DIRECTORY, "readOnly": True})
+        volumes.append(
+            {
+                "name": "ringback-audio",
+                "persistentVolumeClaim": {
+                    "claimName": early_media.ringback_persistent_volume_claim_ref.name,
+                    "readOnly": True,
+                },
+            }
+        )
     checksum = stable_hash(configs)
     secret = {
         "apiVersion": "v1",
@@ -218,19 +245,11 @@ def build_asterisk_pool_resources(name: str, namespace: str, owner: dict[str, An
                         {
                             "name": "asterisk",
                             "image": spec.image,
-                            "volumeMounts": [
-                                {
-                                    "name": "config",
-                                    "mountPath": f"/etc/asterisk/{filename}",
-                                    "subPath": filename,
-                                    "readOnly": True,
-                                }
-                                for filename in configs
-                            ],
+                            "volumeMounts": mounts,
                             "readinessProbe": {"exec": {"command": ["asterisk", "-rx", "core show uptime"]}, "periodSeconds": 10},
                         }
                     ],
-                    "volumes": [{"name": "config", "secret": {"secretName": f"{base}-config"}}],
+                    "volumes": volumes,
                 },
             },
         },

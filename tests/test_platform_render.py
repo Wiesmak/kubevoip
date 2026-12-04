@@ -1,5 +1,5 @@
-from kubevoip.models import SIPGatewaySpec
-from kubevoip.platform_render import render_kamailio_config
+from kubevoip.models import AsteriskPoolSpec, SIPGatewaySpec
+from kubevoip.platform_render import render_kamailio_config, render_worker_configs
 
 
 def gateway_spec() -> SIPGatewaySpec:
@@ -106,7 +106,64 @@ def test_kamailio_record_route_uses_internal_and_external_addresses():
 def test_kamailio_uses_single_record_route_when_addresses_match():
     rendered = render_kamailio_config(gateway_spec(), "home", "test", "198.51.100.10", "198.51.100.10", ["udp:rtpengine:2223"])
     assert "record_route();" in rendered
-    assert "record_route_preset" not in rendered
+    assert "} else { record_route(); }" in rendered
+
+
+def test_kamailio_routes_early_media_legs():
+    rendered = render_kamailio_config(gateway_spec(), "home", "test", "198.51.100.10", "10.0.0.10", ["udp:rtpengine:2223"])
+
+    strip = rendered.index('remove_hf("X-KubeVoIP-Destination");')
+    validate = rendered.index('if (!($rU =~ "^[+0-9.*]+$"))')
+    preserve = rendered.index("$var(original_destination) = $rU;")
+    append = rendered.index(r'append_hf("X-KubeVoIP-Destination: $var(original_destination)\r\n");')
+    rewrite = rendered.index("$rU = $dbr(route=>[0,2]);")
+    assert strip < validate < preserve < append < rewrite
+    assert rendered.count('append_hf("X-KubeVoIP-Destination:') == 1
+    assert rendered.index("proxy_authorize(") < rendered.index("setflag(2);")
+    assert 'isflagset(2) && $avp(target_kind) != "SIPTrunk"' in rendered
+    assert '$ru = "sip:" + $rU + "@" + $dbr(route=>[0,5]);' in rendered
+    assert 'record_route_preset("198.51.100.10:5060;r2=on", "home-sip-gateway.test.svc.cluster.local:5060;r2=on")' in rendered
+    assert 'rtpengine_offer("replace-origin replace-session-connection direction=internal direction=external")' in rendered
+    assert 'else if ($dlg_var(media_target) == "asterisk-out")' in rendered
+    assert 'rtpengine_answer("replace-origin replace-session-connection direction=external direction=internal")' in rendered
+    assert 'if (is_method("CANCEL")) {\n    if (t_check_trans())' in rendered
+
+
+def test_worker_configs_render_early_media():
+    spec = AsteriskPoolSpec.model_validate(
+        {
+            "applications": {
+                "earlyMedia": {
+                    "extension": "705",
+                    "sipUserRef": {"name": "ringback"},
+                    "ringbackPersistentVolumeClaimRef": {"name": "audio"},
+                },
+            },
+        }
+    )
+    configs = render_worker_configs(
+        spec, early_media_auth={"username": "worker", "realm": "home", "host": "gateway.example.net", "ha1": "a" * 32}
+    )
+
+    pjsip = configs["pjsip.conf"]
+    assert "outbound_auth=kamailio-out" in pjsip
+    assert "contact=sip:gateway.example.net:5060" in pjsip
+    assert f"auth_type=md5\nusername=worker\nrealm=home\nmd5_cred={'a' * 32}" in pjsip
+    assert pjsip.count("direct_media=no") == 2
+
+    app = configs["extensions.conf"].split("exten => 705,1,")[1]
+    assert "Answer()" not in app
+    assert app.index("FILTER(0-9+.*") < app.index("Progress()")
+    assert "GotoIf($[0${LEN(${KUBEVOIP_DIAL})} = 0 | 0${LEN(${KUBEVOIP_DIAL})} != 0${LEN(${KUBEVOIP_DEST})}]?invalid)" in app
+    assert 'GotoIf($["${DIALSTATUS}" = "NOANSWER"]?timeout)' in app
+    assert app.index("Progress()") < app.index("Dial(PJSIP/${KUBEVOIP_DIAL}@kamailio-out,90,m(kubevoip-ringback)i)")
+    assert configs["musiconhold.conf"].splitlines() == [
+        "[kubevoip-ringback]",
+        "mode=files",
+        "directory=/var/lib/asterisk/moh/kubevoip-ringback",
+        "sort=alpha",
+        "answeredonly=no",
+    ]
 
 
 def test_kamailio_homer_capture_is_opt_in():

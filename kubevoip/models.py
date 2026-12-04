@@ -121,8 +121,21 @@ class MediaRelaySpec(Model):
         return self
 
 
+class EarlyMediaApplicationSpec(Model):
+    extension: str = Field(default="702", pattern=r"^[0-9]+$")
+    sip_user_ref: LocalReference = Field(alias="sipUserRef")
+    ringback_persistent_volume_claim_ref: LocalReference = Field(alias="ringbackPersistentVolumeClaimRef")
+
+
 class ApplicationsSpec(Model):
     echo_extension: str = Field(default="600", alias="echoExtension", pattern=r"^[0-9]+$")
+    early_media: EarlyMediaApplicationSpec | None = Field(default=None, alias="earlyMedia")
+
+    @model_validator(mode="after")
+    def validate_early_media_extension(self) -> "ApplicationsSpec":
+        if self.early_media and self.early_media.extension == self.echo_extension:
+            raise ValueError("earlyMedia extension collides with an existing application extension")
+        return self
 
 
 class AsteriskPoolSpec(Model):
