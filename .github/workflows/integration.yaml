@@ -49,6 +49,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        userNamespaces: [ false, true ]
     steps:
       - uses: actions/checkout@v6
       - uses: docker/setup-buildx-action@v4.1.0
@@ -67,21 +71,84 @@ jobs:
           tags: kubevoip-sipp:test
           cache-from: type=gha,scope=integration-sipp
           cache-to: type=gha,scope=integration-sipp,mode=max
+      - name: Checkout Kamailio runtime
+        uses: actions/checkout@v6
+        with:
+          repository: kubevoip/kubevoip-kamailio
+          ref: 4100ee3d7e668db168b2a2ee6db52d32b8fac086
+          path: _kamailio
+      - name: Checkout Asterisk runtime
+        uses: actions/checkout@v6
+        with:
+          repository: kubevoip/kubevoip-asterisk
+          ref: e30872ae6be3ca5efd29a0662db52899a2816634
+          path: _asterisk
+      - name: Build Kamailio runtime
+        uses: docker/build-push-action@v7.2.0
+        with:
+          context: _kamailio
+          load: true
+          tags: kubevoip-kamailio:test
+          cache-from: type=gha,scope=integration-kamailio
+          cache-to: type=gha,scope=integration-kamailio,mode=max
+      - name: Build Asterisk runtime
+        uses: docker/build-push-action@v7.2.0
+        with:
+          context: _asterisk
+          load: true
+          tags: kubevoip-asterisk:test
+          cache-from: type=gha,scope=integration-asterisk
+          cache-to: type=gha,scope=integration-asterisk,mode=max
       - uses: helm/kind-action@v1
         with:
           cluster_name: kind
-      - run: kind load docker-image kubevoip:test kubevoip-sipp:test
-      - uses: azure/setup-helm@v5
+          version: v0.32.0
+          node_image: kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5
+      - name: Fix sysfs mounting for user namespaces
+        if: matrix.userNamespaces == true
+        run: |
+          docker exec --privileged kind-control-plane sh -ec '
+            mkdir -p /mnt/sysfs
+            mountpoint -q /mnt/sysfs || mount -t sysfs none /mnt/sysfs
+            findmnt /mnt/sysfs
+          '
       - run: |
-          helm repo add kubevoip https://charts.kubevoip.com
-          helm repo update
+          kind load docker-image \
+            kubevoip:test \
+            kubevoip-sipp:test \
+            kubevoip-kamailio:test \
+            kubevoip-asterisk:test
+      - name: Checkout development Helm chart
+        uses: actions/checkout@v6
+        with:
+          repository: Wiesmak/kubevoip-charts
+          ref: feat/user-namespaces
+          path: _charts
+      - name: Synchronize development CRDs
+        run: |
+          cp config/crd/platform-crds.yaml \
+            _charts/charts/kubevoip/crds/platform-crds.yaml
+      - uses: azure/setup-helm@v5
+      - name: Install KubeVoIP
+        run: |
           kubectl create namespace asterisk-demo
           kubectl create namespace kubevoip-platform
+
           for namespace in asterisk-demo kubevoip-platform; do
-            helm install kubevoip kubevoip/kubevoip \
+            helm install kubevoip ./_charts/charts/kubevoip \
               --namespace "${namespace}" \
-              --set image.repository=kubevoip --set image.tag=test
-            kubectl -n "${namespace}" wait --for=condition=Available deployment/kubevoip-kubevoip --timeout=180s
+              --set image.repository=kubevoip \
+              --set image.tag=test \
+              --set kamailioImage.repository=kubevoip-kamailio \
+              --set kamailioImage.tag=test \
+              --set asteriskImage.repository=kubevoip-asterisk \
+              --set asteriskImage.tag=test \
+              --set userNamespaces=${{ matrix.userNamespaces }}
+
+            kubectl -n "${namespace}" wait \
+              --for=condition=Available \
+              deployment/kubevoip-kubevoip \
+              --timeout=180s
           done
       - name: Verify namespace-scoped Secret access
         run: |
@@ -137,6 +204,44 @@ jobs:
           ! kubectl -n kubevoip-platform get configmaps -o yaml | grep -E 'integration-password|phone-password|provider-password|provider-user'
           ! kubectl -n kubevoip-platform get networkprofile,callscope,dialpolicy,sipuser,siptrunk,callroute,mediarelay,asteriskpool,sipgateway -o yaml | grep -E 'integration-password|phone-password|provider-password|provider-user'
           ! kubectl -n kubevoip-platform logs deployment/kubevoip-kubevoip | grep -E 'integration-password|phone-password|provider-password|provider-user'
+      - name: Verify pod user namespaces
+        if: matrix.userNamespaces == true
+        run: |
+          namespace=kubevoip-platform
+
+          for workload in \
+            deployment/kubevoip-kubevoip \
+            deployment/home-sip-gateway \
+            deployment/home-rtpengine-0 \
+            deployment/home-rtpengine-1 \
+            statefulset/applications-asterisk-pool
+          do
+            test "$(kubectl -n "$namespace" get "$workload" \
+              -o jsonpath='{.spec.template.spec.hostUsers}')" = "false"
+          done
+
+          for component in kamailio rtpengine asterisk-worker
+          do
+            for pod in $(kubectl -n "$namespace" get pods \
+              -l "app.kubernetes.io/name=$component" -o name)
+            do
+              echo "Checking $pod"
+              kubectl -n "$namespace" exec "$pod" -- id
+              kubectl -n "$namespace" exec "$pod" -- cat /proc/self/uid_map
+
+              test "$(kubectl -n "$namespace" get "$pod" \
+                -o jsonpath='{.spec.hostUsers}')" = "false"
+
+              case "$component" in
+                kamailio) expected=10001 ;;
+                rtpengine) expected=10002 ;;
+                asterisk-worker) expected=1000 ;;
+              esac
+
+              test "$(kubectl -n "$namespace" exec "$pod" \
+                -- id -u)" = "$expected"
+            done
+          done
       - name: Register SIP user and complete platform Echo call
         run: |
           kubectl -n kubevoip-platform create configmap sipp-platform-scenarios \
@@ -251,3 +356,16 @@ jobs:
           kubectl -n kubevoip-platform logs statefulset/applications-asterisk-pool || true
           kubectl -n kubevoip-platform logs statefulset/applications-asterisk-pool --previous || true
           kubectl -n kubevoip-platform logs deployment/home-rtpengine-0 || true
+          kubectl -n kubevoip-platform get sipgateway home -o yaml || true
+          kubectl -n kubevoip-platform get events --sort-by=.lastTimestamp || true
+          kubectl -n kubevoip-platform describe deployment kubevoip-kubevoip || true
+          kubectl -n kubevoip-platform describe deployment home-sip-gateway || true
+          kubectl -n kubevoip-platform logs deployment/kubevoip-kubevoip --previous || true
+          kubectl get pods -A -o wide || true
+          kubectl get events -A --sort-by=.lastTimestamp || true
+          kubectl -n asterisk-demo describe pods || true
+          kubectl -n asterisk-demo describe deployment kubevoip-kubevoip || true
+          docker exec kind-control-plane \
+            journalctl -u kubelet -n 200 --no-pager || true
+          docker exec kind-control-plane \
+            journalctl -u containerd -n 200 --no-pager || true
